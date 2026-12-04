@@ -44,6 +44,67 @@ The output directory holds five JSONL checkpoints from `01_default_handoffs.json
 
 The oracle succeeds if at least one sampled team answers correctly. The handoff gap is oracle accuracy minus default accuracy. Example signal yield counts examples with both successful and failed sampled teams. Agent signal yield counts worker groups whose candidate mean rewards differ.
 
+## Stage 2 worker LoRA training on H200
+
+Stage 2 trains only the workers on frozen evidence. Each worker report has a 200-token budget by default, and the base orchestrator stays frozen. The three algorithms share the same prompts, split, budgets, optimizer, and evaluation protocol.
+
+| `--algo` | Training credit |
+| --- | --- |
+| `handoff_grpo` | Each candidate's mean reward across balanced random teams, centered within its worker group |
+| `shared_grpo` | Centered team reward broadcast to all workers in the aligned team |
+| `judge_gated_grpo` | Centered team reward gated by a judge who sees only the question and one report |
+
+Install the optional training extra in the trainer environment. The target stack uses Python 3.12, CUDA 13 PyTorch 2.11, Transformers 5.8, Accelerate 1.13, and PEFT. Serve inference from a vLLM 0.20 environment. The rollout server and trainer need access to the adapter checkpoint directory at the same absolute path. [vLLM runtime LoRA documentation](https://docs.vllm.ai/en/stable/features/lora/)
+
+```sh
+python3 -m pip install -e '.[rl]'
+./scripts/download_loong.sh
+
+# Rollout and frozen synthesis, on GPUs 0 and 1.
+CUDA_VISIBLE_DEVICES=0,1 ./scripts/serve_vllm_rl.sh
+```
+
+On eight H200s you can reserve GPUs 2 and 3 for a separate judge and train on GPUs 4–7. In another terminal, start the optional judge.
+
+```sh
+CUDA_VISIBLE_DEVICES=2,3 vllm serve Qwen/Qwen3-32B \
+  --host 127.0.0.1 --port 8001 --tensor-parallel-size 2 \
+  --dtype bfloat16 --max-model-len 8192 --generation-config vllm
+```
+
+In the trainer terminal, choose the holdout once and reuse the same dataset filters and split settings for each algorithm. This example reserves 10 examples with seed 42 and uses the remaining examples for training.
+
+```sh
+CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --standalone --nproc-per-node=4 scripts/train_rl.py \
+  --input data/loong/loong.jsonl --doc-path data/loong/doc --types paper --levels 1 \
+  --test-limit 10 --seed 42 --output-dir outputs/rl/handoff_grpo --algo handoff_grpo \
+  --agents 4 --candidates 8 --rounds 3 --handoff-tokens 200 \
+  --batch-size 2 --gradient-accumulation-steps 2 --steps 100 --eval-every 10 \
+  --judge-base-url http://localhost:8001/v1 --judge-model Qwen/Qwen3-32B
+```
+
+On four H200s, use `CUDA_VISIBLE_DEVICES=2 python3 scripts/train_rl.py` for single-GPU training, or `CUDA_VISIBLE_DEVICES=2,3 torchrun --standalone --nproc-per-node=2 scripts/train_rl.py` for DDP. Use the same training options. Omit the two judge endpoint flags to score with the frozen base on the rollout server, or point them at an independent judge. Train each baseline with its own output directory.
+
+- Use `--test-ids path/to/ids.txt` for a fixed holdout. It accepts one ID per line or a `.jsonl` file with `example_id` or `id` fields, including a Stage 1 evaluation checkpoint. `--train-limit` samples from the eligible training examples after removing the holdout.
+- Each step collects up to `batch-size × gradient-accumulation-steps` examples. By default, two optimizer updates reuse the same rollout and fixed old-policy logprobs. `--normalize-std` standardizes centered advantages. `--length-overflow-penalty` applies only to reports with a `length` finish reason. `--max-train-prompt-tokens` skips over-cap prompts during training and logs skipped counts.
+- Training evaluates the full held-out set before the first step, at `--eval-every` intervals, and at the final step. Example-level JSONL logs live under `rollouts/` and `eval/`. Each `adapters/step_XXXX/` holds the PEFT adapter and `trainer_state.pt`. The run's `metrics.jsonl` records training and Pass@1 metrics.
+- Resume with the same settings and `--resume-from outputs/rl/handoff_grpo`. This selects the latest checkpoint and reuses completed rollout or evaluation stages. Increase `--steps` to extend the run.
+
+## Stage 2 Pass@1 and cross-orchestrator transfer
+
+Evaluation takes one greedy handoff from each worker and makes one greedy synthesis call to the frozen orchestrator. Use the same holdout, evidence partition, token budgets, and scorer as in training. Omit `--adapter-path` for the base worker and use a separate output directory for each policy. When `--input` already contains only held-out examples, omit both split flags.
+
+```sh
+python3 scripts/eval_handoff.py \
+  --input data/loong/loong.jsonl --doc-path data/loong/doc --types paper --levels 1 \
+  --test-limit 10 --seed 42 --agents 4 --handoff-tokens 200 \
+  --adapter-path outputs/rl/handoff_grpo/adapters/step_0100 \
+  --judge-base-url http://localhost:8001/v1 --judge-model Qwen/Qwen3-32B \
+  --output-dir outputs/eval/handoff_grpo
+```
+
+For zero-shot transfer, add `--orchestrator-base-url http://localhost:8002/v1 --orchestrator-model Qwen/Qwen3-14B` with that model already served, and use a new output directory. The original worker endpoint still serves the same LoRA adapter. Set `ORCHESTRATOR_API_KEY` and `JUDGE_API_KEY` if the respective endpoints require credentials. The rollout launcher defaults to loopback because it enables runtime adapter management.
+
 ## Offline tests
 
 ```sh

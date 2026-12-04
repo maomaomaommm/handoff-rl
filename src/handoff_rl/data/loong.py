@@ -21,6 +21,7 @@ def load_loong(
     sets: Collection[int] | None = None,
     limit: int | None = None,
     seed: int = 0,
+    example_ids: Collection[str] | None = None,
 ) -> list[MultiDocExample]:
     @lru_cache(maxsize=1)
     def legal_documents() -> dict[str, dict[str, str]]:
@@ -31,6 +32,8 @@ def load_loong(
     for line_number, row in select_rows(path, types=types, levels=levels, sets=sets, limit=limit, seed=seed):
         try:
             example_id = str(row["id"])
+            if example_ids is not None and example_id not in example_ids:
+                continue
             doc_type = row["type"]
             level = str(row["level"])
             instruction = row["instruction"]

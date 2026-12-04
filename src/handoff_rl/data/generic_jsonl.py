@@ -60,14 +60,17 @@ def load_generic_jsonl(
     sets: Collection[int] | None = None,
     limit: int | None = None,
     seed: int = 0,
+    example_ids: Collection[str] | None = None,
 ) -> list[MultiDocExample]:
     examples = []
     for line_number, row in select_rows(path, types=types, levels=levels, sets=sets, limit=limit, seed=seed):
         try:
+            example_id = row.get("example_id", row.get("id"))
+            if example_ids is not None and str(example_id) not in example_ids:
+                continue
             documents = row["documents"]
             if not isinstance(documents, list) or not documents:
                 raise ValueError("documents must be a nonempty list")
-            example_id = row.get("example_id", row.get("id"))
             if not isinstance(example_id, (str, int)) or not str(example_id).strip():
                 raise ValueError("an example_id or id is required")
             examples.append(MultiDocExample(

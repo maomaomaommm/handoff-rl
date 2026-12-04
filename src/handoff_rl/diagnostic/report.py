@@ -6,10 +6,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 
-def atomic_write(path: Path, text: str) -> None:
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
+from ..checkpoint import atomic_write
 
 
 def _metrics(evaluations: Sequence[dict[str, Any]]) -> dict[str, int | float]:

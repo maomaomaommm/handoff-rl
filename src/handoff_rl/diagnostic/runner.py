@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 import fcntl
-import hashlib
 import json
-import os
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Sequence, TypeVar
+from typing import Any, Callable, Sequence
 
+from ..checkpoint import ExampleCheckpoint, example_fingerprint, gather
 from ..data.partition import partition_documents
 from ..data.types import MultiDocExample
 from ..llm.client import ChatResult, LLMClient, Message
@@ -26,20 +24,6 @@ CHECKPOINTS = (
     "05_evaluations.jsonl",
 )
 
-T = TypeVar("T")
-
-
-async def _gather(calls: Iterable[Awaitable[T]]) -> list[T]:
-    tasks = [asyncio.ensure_future(call) for call in calls]
-    try:
-        return await asyncio.gather(*tasks)
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
 @dataclass(frozen=True)
 class RunConfig:
     agents: int = 4
@@ -55,45 +39,6 @@ class RunConfig:
             raise ValueError("agent, candidate, round, and token budgets must be positive")
         if self.max_context_tokens is not None and self.max_context_tokens <= self.answer_tokens:
             raise ValueError("max context tokens must exceed the answer token budget")
-
-
-class _Checkpoint:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.rows: dict[str, dict[str, Any]] = {}
-        with path.open("a+b") as source:
-            source.seek(0)
-            while line := source.readline():
-                try:
-                    record = json.loads(line)
-                except ValueError as error:
-                    if not line.endswith(b"\n"):
-                        # An interrupted append can leave an incomplete final row.
-                        source.truncate(source.tell() - len(line))
-                        break
-                    raise ValueError(f"{path}: invalid checkpoint row") from error
-                key = record["example_id"]
-                if key in self.rows:
-                    raise ValueError(f"{path}: duplicate example_id {key!r}")
-                self.rows[key] = record
-                if not line.endswith(b"\n"):
-                    source.write(b"\n")
-                    break
-
-    def get(self, example_id: str, fingerprint: str) -> dict[str, Any] | None:
-        row = self.rows.get(example_id)
-        if row is not None and row["example_sha256"] != fingerprint:
-            raise ValueError(f"dataset changed for {example_id!r} in {self.path}; use a new output directory")
-        return row
-
-    def append(self, example_id: str, fingerprint: str, payload: dict[str, Any]) -> dict[str, Any]:
-        row = {"example_id": example_id, "example_sha256": fingerprint, **payload}
-        with self.path.open("a", encoding="utf-8") as sink:
-            sink.write(json.dumps(row, ensure_ascii=False) + "\n")
-            sink.flush()
-            os.fsync(sink.fileno())
-        self.rows[example_id] = row
-        return row
 
 
 class DiagnosticRunner:
@@ -141,7 +86,7 @@ class DiagnosticRunner:
         else:
             atomic_write(config_path, config_text + "\n")
 
-        checkpoints = [_Checkpoint(self.output_dir / name) for name in CHECKPOINTS]
+        checkpoints = [ExampleCheckpoint(self.output_dir / name) for name in CHECKPOINTS]
         pending = iter(examples)
         evaluations: dict[str, dict[str, Any]] = {}
 
@@ -151,15 +96,13 @@ class DiagnosticRunner:
                 if on_example is not None:
                     on_example()
 
-        await _gather(work() for _ in range(min(len(examples), self.parallel_examples)))
+        await gather(work() for _ in range(min(len(examples), self.parallel_examples)))
         return write_summary(self.output_dir, [evaluations[example.example_id] for example in examples])
 
     async def _run_example(
-        self, example: MultiDocExample, checkpoints: list[_Checkpoint],
+        self, example: MultiDocExample, checkpoints: list[ExampleCheckpoint],
     ) -> dict[str, Any]:
-        fingerprint = hashlib.sha256(
-            json.dumps(asdict(example), ensure_ascii=False, sort_keys=True).encode("utf-8"),
-        ).hexdigest()
+        fingerprint = example_fingerprint(example)
         records = [checkpoint.get(example.example_id, fingerprint) for checkpoint in checkpoints]
         if any(left is None and right is not None for left, right in zip(records, records[1:])):
             raise ValueError(f"incomplete checkpoint chain for {example.example_id!r}")
@@ -180,7 +123,7 @@ class DiagnosticRunner:
             prompts = []
 
         if default is None:
-            handoffs = await _gather(
+            handoffs = await gather(
                 self.client.complete(messages, max_tokens=config.handoff_tokens) for messages in prompts
             )
             answer = await self._answer(example, [result.choices[0].text for result in handoffs])
@@ -198,7 +141,7 @@ class DiagnosticRunner:
                 raw = save(1, {**raw_usage, "answer": answer.choices[0].text, "answer_usage": asdict(answer)})
         if samples is None:
             rng = random.Random(f"{config.seed}:{example.example_id}:handoffs")
-            candidates = await _gather(
+            candidates = await gather(
                 self.client.complete(
                     messages, max_tokens=config.handoff_tokens, temperature=0.9,
                     n=config.candidates, seed=rng.randrange(2**31),
@@ -211,7 +154,7 @@ class DiagnosticRunner:
                 config.agents, config.candidates, config.rounds, seed=f"{config.seed}:{example.example_id}",
             )
             reports = [[choice["text"] for choice in result["choices"]] for result in samples["handoffs"]]
-            answers = await _gather(self._answer(example, [reports[i][m] for i, m in enumerate(team)]) for team in teams)
+            answers = await gather(self._answer(example, [reports[i][m] for i, m in enumerate(team)]) for team in teams)
             paired = save(3, {"teams": teams, "answers": [answer.choices[0].text for answer in answers]})
 
         assert raw is not None
@@ -238,7 +181,7 @@ class DiagnosticRunner:
     ) -> dict[str, Any]:
         raw_overflow = bool(raw.get("overflow", False))
         to_score = [default_answer, *paired["answers"]] if raw_overflow else [default_answer, raw["answer"], *paired["answers"]]
-        scores = await _gather(self.evaluator.score(example, answer) for answer in to_score)
+        scores = await gather(self.evaluator.score(example, answer) for answer in to_score)
         if raw_overflow:
             default, *pairings = scores
             raw_score_val = 0
