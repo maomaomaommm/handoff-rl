@@ -123,6 +123,7 @@ def _update_policy(
                 weight = length if local_samples else 0
                 (loss * (weight * gradient_scale)).backward()
             stats += torch.stack((loss.detach(), kl.detach())) * weight
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], max_norm=1.0)
         optimizer.step()
 
     if world_size > 1:

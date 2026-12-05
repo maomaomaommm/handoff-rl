@@ -92,8 +92,8 @@ def grpo_loss(
     """Return the mean clipped GRPO loss and mean Schulman KL over completion tokens."""
     import torch
 
-    ratio = (new_logprobs - old_logprobs).exp()
-    log_ref_ratio = ref_logprobs - new_logprobs
+    ratio = (new_logprobs - old_logprobs).clamp(-20.0, 20.0).exp()
+    log_ref_ratio = (ref_logprobs - new_logprobs).clamp(-10.0, 10.0)
     kl = log_ref_ratio.expm1() - log_ref_ratio
     surrogate = torch.minimum(ratio * advantage, ratio.clamp(1 - clip_eps, 1 + clip_eps) * advantage)
     return (kl_beta * kl - surrogate).mean(), kl.mean()
