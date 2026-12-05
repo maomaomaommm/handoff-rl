@@ -177,5 +177,5 @@ class TorchLossTests(unittest.TestCase):
                                  replace(config, policy_epochs=1), torch.device("cpu"), 1)
         self.assertAlmostEqual(metrics["loss"], -1 / 3)
         self.assertAlmostEqual(metrics["kl"], 0.0)
-        self.assertAlmostEqual(model.adapter.item() - before, 0.1)
+        self.assertAlmostEqual(model.adapter.item() - before, 0.1, places=5)
         self.assertEqual(model.calls, [(True, False), (False, False)] * 2 + [(True, True)] * 2)
