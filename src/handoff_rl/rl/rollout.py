@@ -13,7 +13,7 @@ from ..data.types import MultiDocExample
 from ..diagnostic.evaluator import Evaluator, parse_judge_score
 from ..diagnostic.matching import make_pairings
 from ..diagnostic.prompts import orchestrator_messages, worker_messages
-from ..llm.client import Completion, LLMClient, LoRAClient, Message
+from ..llm.client import Completion, LLMClient, LoRAClient, Message, strip_thinking
 from .attribution import handoff_grpo, has_signal, judge_gated_grpo, shared_grpo
 from .config import RLConfig
 
@@ -84,11 +84,12 @@ class WorkerAdapter:
 class RolloutCollector:
     def __init__(
         self, client: LLMClient, evaluator: Evaluator, config: RLConfig, *,
-        base_model: str, utility_judge: LLMClient | None = None,
+        base_model: str, utility_judge: LLMClient | None = None, orchestrator: LLMClient | None = None,
     ) -> None:
         if config.algo == "judge_gated_grpo" and utility_judge is None:
             raise ValueError("judge_gated_grpo requires a report utility judge")
         self.client = client
+        self.orchestrator = orchestrator or client
         self.evaluator = evaluator
         self.config = config
         self.base_model = base_model
@@ -144,11 +145,14 @@ class RolloutCollector:
         else:
             teams = [(candidate,) * config.agents for candidate in range(config.candidates)]
 
+        def handoff_text(text: str) -> str:
+            return strip_thinking(text) if config.worker_thinking else text
+
         answer_row = answer_log.get(key, fingerprint)
         if answer_row is None:
             answers = await gather(
-                synthesize(self.client, self.base_model, example,
-                           [reports[i][m].text for i, m in enumerate(team)], config.answer_tokens)
+                synthesize(self.orchestrator, self.base_model, example,
+                           [handoff_text(reports[i][m].text) for i, m in enumerate(team)], config.answer_tokens)
                 for team in teams
             )
             answer_row = answer_log.append(key, fingerprint, {"answers": answers, "teams": teams})
@@ -166,7 +170,10 @@ class RolloutCollector:
         else:
             utility_row = utility_log.get(key, fingerprint)
             if utility_row is None:
-                scores = await gather(self._utility(example.question, report.text) for group in reports for report in group)
+                scores = await gather(
+                    self._utility(example.question, handoff_text(report.text))
+                    for group in reports for report in group
+                )
                 utility_row = utility_log.append(key, fingerprint, {
                     "utilities": [scores[i:i + config.candidates] for i in range(0, len(scores), config.candidates)],
                 })

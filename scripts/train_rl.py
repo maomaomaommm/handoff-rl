@@ -50,7 +50,7 @@ async def _run(args: argparse.Namespace) -> None:
         worker, orchestrator, scorer, judge, base, settings = make_clients(
             args, stack, utility_judge=config.algo == "judge_gated_grpo",
         )
-        collector = RolloutCollector(worker, scorer, config, base_model=base, utility_judge=judge)
+        collector = RolloutCollector(worker, scorer, config, base_model=base, utility_judge=judge, orchestrator=orchestrator)
         evaluator = Pass1Evaluator(worker, orchestrator, scorer, config.pass1, orchestrator_model=base)
         trainer = GRPOTrainer(config, model=args.model, output_dir=args.output_dir, client=worker,
                               collector=collector, evaluator=evaluator, client_settings=settings)

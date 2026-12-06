@@ -28,9 +28,9 @@ class EncodedHandoff:
     advantage: float
 
 
-def encode_prompt(tokenizer: HandoffTokenizer, messages: list[Message]) -> tuple[int, ...]:
+def encode_prompt(tokenizer: HandoffTokenizer, messages: list[Message], *, enable_thinking: bool = False) -> tuple[int, ...]:
     prompt = tuple(tokenizer.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=True, return_dict=False, enable_thinking=False,
+        messages, tokenize=True, add_generation_prompt=True, return_dict=False, enable_thinking=enable_thinking,
     ))
     if not prompt:
         raise ValueError("the chat template returned an empty prompt")

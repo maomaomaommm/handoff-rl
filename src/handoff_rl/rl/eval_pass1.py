@@ -10,7 +10,7 @@ from typing import Sequence
 from ..checkpoint import ExampleCheckpoint, atomic_write, check_settings, example_fingerprint, gather
 from ..data.types import MultiDocExample
 from ..diagnostic.evaluator import Evaluator
-from ..llm.client import LLMClient
+from ..llm.client import LLMClient, strip_thinking
 from .config import Pass1Config
 from .rollout import handoff_prompts, synthesize
 
@@ -92,8 +92,12 @@ class Pass1Evaluator:
             })
         answer = answer_log.get(key, fingerprint)
         if answer is None:
+            handoff_texts = [
+                strip_thinking(report["text"]) if self.config.worker_thinking else report["text"]
+                for report in handoffs["reports"]
+            ]
             text = await synthesize(self.orchestrator, self.orchestrator_model, example,
-                                    [report["text"] for report in handoffs["reports"]], self.config.answer_tokens)
+                                    handoff_texts, self.config.answer_tokens)
             answer = answer_log.append(key, fingerprint, {"answer": text})
         score = score_log.get(key, fingerprint)
         if score is None:

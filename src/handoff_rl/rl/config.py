@@ -14,6 +14,7 @@ class Pass1Config:
     handoff_tokens: int = 200
     answer_tokens: int = 1024
     seed: int = 0
+    worker_thinking: bool = False
 
     def __post_init__(self) -> None:
         if min(self.agents, self.handoff_tokens, self.answer_tokens) < 1:
@@ -62,4 +63,4 @@ class RLConfig(Pass1Config):
 
     @property
     def pass1(self) -> Pass1Config:
-        return Pass1Config(self.agents, self.handoff_tokens, self.answer_tokens, self.seed)
+        return Pass1Config(self.agents, self.handoff_tokens, self.answer_tokens, self.seed, self.worker_thinking)

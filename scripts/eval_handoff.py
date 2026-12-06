@@ -40,7 +40,7 @@ def _adapter_id(path: Path) -> str:
 
 async def _run(args: argparse.Namespace) -> None:
     _, test = load_examples(args, training=False)
-    config = Pass1Config(args.agents, args.handoff_tokens, args.answer_tokens, args.seed)
+    config = Pass1Config(args.agents, args.handoff_tokens, args.answer_tokens, args.seed, args.worker_thinking)
     async with AsyncExitStack() as stack:
         worker, orchestrator, scorer, _, orchestrator_model, settings = make_clients(args, stack)
         adapter = WorkerAdapter(worker, args.model)

@@ -56,7 +56,7 @@ def encode_rollouts(
         for sample in rollout.samples:
             key = (rollout.example_id, sample.metadata["worker_index"])
             if key not in prompts:
-                prompts[key] = encode_prompt(tokenizer, sample.prompt_messages)
+                prompts[key] = encode_prompt(tokenizer, sample.prompt_messages, enable_thinking=config.worker_thinking)
             prompt = prompts[key]
             if len(prompt) > config.max_train_prompt_tokens:
                 skipped_prompt += 1

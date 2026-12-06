@@ -51,6 +51,8 @@ def add_common_args(parser: argparse.ArgumentParser, *, training: bool) -> None:
     parser.add_argument("--agents", "--k", type=int, default=defaults.agents)
     parser.add_argument("--handoff-tokens", "--b", type=int, default=defaults.handoff_tokens)
     parser.add_argument("--answer-tokens", type=int, default=defaults.answer_tokens)
+    parser.add_argument("--worker-thinking", action="store_true",
+                        help="Enable private <think> reasoning for workers; strip <think> before orchestrator synthesis")
     parser.add_argument("--base-url", type=api_url, default="http://localhost:8000/v1")
     parser.add_argument("--model", default="Qwen/Qwen3-8B", help="Base worker model served by vLLM")
     parser.add_argument("--api-key", help="Defaults to OPENAI_API_KEY or EMPTY")
@@ -103,7 +105,8 @@ def make_clients(
         stack.push_async_callback(client.close)
         return client
 
-    worker = create(args.base_url, args.model, base_key, disable_thinking=True)
+    worker_thinking = bool(getattr(args, "worker_thinking", False))
+    worker = create(args.base_url, args.model, base_key, disable_thinking=not worker_thinking)
     orchestrator_url = getattr(args, "orchestrator_base_url", None) or args.base_url
     orchestrator_model = getattr(args, "orchestrator_model", None) or args.model
     separate_orchestrator = orchestrator_url != args.base_url or orchestrator_model != args.model
@@ -114,7 +117,10 @@ def make_clients(
     if disable_thinking is None:
         disable_thinking = not separate_orchestrator
     orchestrator = worker
-    if separate_orchestrator or not disable_thinking or (orchestrator_key and orchestrator_key != base_key):
+    if (
+        separate_orchestrator or disable_thinking != (not worker_thinking)
+        or (orchestrator_key and orchestrator_key != base_key)
+    ):
         key = orchestrator_key or (base_key if orchestrator_url == args.base_url else "EMPTY")
         orchestrator = create(orchestrator_url, orchestrator_model, key, disable_thinking=disable_thinking)
     settings: dict[str, object] = {
