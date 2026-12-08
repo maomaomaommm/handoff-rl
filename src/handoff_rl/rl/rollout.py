@@ -14,7 +14,10 @@ from ..diagnostic.evaluator import Evaluator, parse_judge_score
 from ..diagnostic.matching import make_pairings
 from ..diagnostic.prompts import orchestrator_messages, worker_messages
 from ..llm.client import Completion, LLMClient, LoRAClient, Message, strip_thinking
-from .attribution import handoff_grpo, has_signal, judge_gated_grpo, shared_grpo
+from .attribution import (
+    counterfactual_grpo, handoff_grpo, has_signal, judge_gated_grpo,
+    make_counterfactual_pairings, shared_grpo,
+)
 from .config import RLConfig
 
 REPORT_JUDGE = (
@@ -140,8 +143,14 @@ class RolloutCollector:
                 "reports": [[asdict(choice) for choice in result.choices] for result in results],
             })
         reports = [[Completion(**choice) for choice in group] for group in candidate_row["reports"]]
+        anchors: list[tuple[int, ...]] = []
         if config.algo == "handoff_grpo":
-            teams = make_pairings(config.agents, config.candidates, config.rounds, seed=f"{salt}:teams")
+            if config.pairing_mode == "counterfactual":
+                anchors, teams = make_counterfactual_pairings(
+                    config.agents, config.candidates, config.rounds, seed=f"{salt}:teams",
+                )
+            else:
+                teams = make_pairings(config.agents, config.candidates, config.rounds, seed=f"{salt}:teams")
         else:
             teams = [(candidate,) * config.agents for candidate in range(config.candidates)]
 
@@ -163,8 +172,14 @@ class RolloutCollector:
         rewards: list[int] = reward_row["rewards"]
 
         if config.algo == "handoff_grpo":
-            _, advantages = handoff_grpo(teams, rewards, config.agents, config.candidates,
-                                         normalize_std=config.normalize_std)
+            if config.pairing_mode == "counterfactual":
+                _, advantages = counterfactual_grpo(
+                    anchors, teams, rewards, config.agents, config.candidates,
+                    normalize_std=config.normalize_std,
+                )
+            else:
+                _, advantages = handoff_grpo(teams, rewards, config.agents, config.candidates,
+                                             normalize_std=config.normalize_std)
         elif utility_log is None:
             advantages = shared_grpo(rewards, config.agents, normalize_std=config.normalize_std)
         else:

@@ -71,21 +71,30 @@ class RolloutEndToEnd(unittest.IsolatedAsyncioTestCase):
         return [json.loads(line) for line in (output / filename).read_text(encoding="utf-8").splitlines()]
 
     async def test_three_algorithms_use_batched_worker_requests_and_frozen_base_synthesis(self) -> None:
-        expected_counts = {"handoff_grpo": 9, "shared_grpo": 3, "judge_gated_grpo": 3}
+        cases = (
+            ("handoff_grpo", "counterfactual", None),
+            ("handoff_grpo", "latin", 9),
+            ("shared_grpo", "counterfactual", 3),
+            ("judge_gated_grpo", "counterfactual", 3),
+        )
         sampled = []
-        for algo, teams_expected in expected_counts.items():
-            with self.subTest(algo=algo):
+        for algo, pairing_mode, teams_expected in cases:
+            label = f"{algo}_{pairing_mode}"
+            with self.subTest(algo=algo, pairing_mode=pairing_mode):
                 client = MockLLMClient(respond, model=BASE)
                 judge = MockLLMClient(utility)
-                config = replace(self.config, algo=algo)
-                directory = self.output / algo
+                config = replace(self.config, algo=algo, pairing_mode=pairing_mode)
+                directory = self.output / label
                 collector = RolloutCollector(client, Evaluator("exact"), config, base_model=BASE, utility_judge=judge)
                 result, = await collector.collect(
                     [self.train], step=1, worker_model="worker-lora", output_dir=directory, policy_id="one",
                 )
                 self.assertEqual(result.example_id, "train")
                 worker, synthesis = client.requests[:2], client.requests[2:]
-                self.assertEqual(len(synthesis), teams_expected)
+                if teams_expected is not None:
+                    self.assertEqual(len(synthesis), teams_expected)
+                else:
+                    self.assertLessEqual(len(synthesis), 3 * 3)
                 for request in worker:
                     self.assertEqual((request.model, request.n, request.max_tokens, request.temperature),
                                      ("worker-lora", 3, 7, 0.9))
@@ -94,10 +103,10 @@ class RolloutEndToEnd(unittest.IsolatedAsyncioTestCase):
                                      (BASE, 1, 29, 0.0))
                 sampled.append(worker)
                 teams = self.stage(directory, "team_answers.jsonl")[0]["teams"]
-                if algo == "handoff_grpo":
+                if algo == "handoff_grpo" and pairing_mode == "latin":
                     for group in zip(*teams):
                         self.assertEqual(Counter(group), {0: 3, 1: 3, 2: 3})
-                else:
+                elif algo != "handoff_grpo":
                     self.assertEqual(teams, [[0, 0], [1, 1], [2, 2]])
                     self.assertEqual(result.team_rewards, [1, 0, 0])
                     self.assertEqual(len(result.samples), 6)
@@ -114,8 +123,8 @@ class RolloutEndToEnd(unittest.IsolatedAsyncioTestCase):
                     [self.train], step=1, worker_model="reloaded-worker", output_dir=directory, policy_id="one",
                 ), [result])
                 self.assertEqual((len(client.requests), len(judge.requests)), before)
-        self.assertEqual(sampled[0], sampled[1])
-        self.assertEqual(sampled[1], sampled[2])
+        for other in sampled[1:]:
+            self.assertEqual(sampled[0], other)
 
     async def test_overflow_penalty_applies_only_to_length_and_failed_judge_resumes(self) -> None:
         config = replace(self.config, algo="judge_gated_grpo", length_overflow_penalty=0.25)

@@ -5,7 +5,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from handoff_rl.data.splits import read_test_ids, split_ids, validate_disjoint
-from handoff_rl.rl.attribution import handoff_grpo, has_signal, judge_gated_grpo, shared_grpo
+from handoff_rl.rl.attribution import (
+    counterfactual_grpo, handoff_grpo, has_signal, judge_gated_grpo,
+    make_counterfactual_pairings, shared_grpo,
+)
 
 
 class AttributionTests(unittest.TestCase):
@@ -49,6 +52,24 @@ class AttributionTests(unittest.TestCase):
             judge_gated_grpo([0, 1], [[1]])
         with self.assertRaisesRegex(ValueError, "binary scores"):
             shared_grpo([0, 2], 1)
+
+    def test_counterfactual_zero_noise_on_k8_distractor_workers(self) -> None:
+        # 8 workers, 8 candidates, 2 anchor rounds: only workers 0 and 3 hold causal evidence!
+        anchors, teams = make_counterfactual_pairings(8, 8, 2, seed=42)
+        self.assertLessEqual(len(teams), 2 * (1 + 8 * 7))
+        # Reward is 1 iff worker 0 picks candidate in {0, 1} AND worker 3 picks candidate in {0, 2, 4}.
+        rewards = [int(team[0] in (0, 1) and team[3] in (0, 2, 4)) for team in teams]
+        values, advantages = counterfactual_grpo(anchors, teams, rewards, 8, 8, normalize_std=True)
+        # All 6 distractor workers (1, 2, 4, 5, 6, 7) MUST have exact 0.0 advantage and no signal!
+        for distractor in (1, 2, 4, 5, 6, 7):
+            self.assertEqual(advantages[distractor], [0.0] * 8)
+            self.assertFalse(has_signal(advantages[distractor]))
+        # Causal worker(s) whose anchor teammate succeeded get clean, exact unit-std signal!
+        self.assertTrue(has_signal(advantages[0]) or has_signal(advantages[3]))
+        for worker in (0, 3):
+            if has_signal(advantages[worker]):
+                self.assertAlmostEqual(sum(advantages[worker]), 0.0)
+                self.assertAlmostEqual(sum(x * x for x in advantages[worker]) / 8, 1.0)
 
 
 class SplitTests(unittest.TestCase):

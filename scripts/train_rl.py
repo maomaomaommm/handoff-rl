@@ -7,7 +7,7 @@ import os
 from contextlib import AsyncExitStack
 from pathlib import Path
 
-from handoff_rl.rl.config import ALGORITHMS, RLConfig
+from handoff_rl.rl.config import ALGORITHMS, PAIRING_MODES, RLConfig
 from handoff_rl.rl.eval_pass1 import Pass1Evaluator
 from handoff_rl.rl.rollout import RolloutCollector
 from handoff_rl.rl.trainer import GRPOTrainer
@@ -22,6 +22,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--algo", choices=ALGORITHMS, default=defaults.algo)
     parser.add_argument("--candidates", "--m", type=int, default=defaults.candidates)
     parser.add_argument("--rounds", "--p", type=int, default=defaults.rounds)
+    parser.add_argument("--pairing-mode", choices=PAIRING_MODES, default=defaults.pairing_mode,
+                        help="Common-teammate counterfactual (default) or Latin-square pairing")
     parser.add_argument("--temperature", type=float, default=defaults.temperature)
     parser.add_argument("--normalize-std", action="store_true")
     parser.add_argument("--length-overflow-penalty", type=float, default=defaults.length_overflow_penalty)

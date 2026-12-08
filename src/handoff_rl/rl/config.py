@@ -6,6 +6,8 @@ from typing import Literal
 
 Algorithm = Literal["handoff_grpo", "shared_grpo", "judge_gated_grpo"]
 ALGORITHMS = ("handoff_grpo", "shared_grpo", "judge_gated_grpo")
+PairingMode = Literal["counterfactual", "latin"]
+PAIRING_MODES = ("counterfactual", "latin")
 
 
 @dataclass(frozen=True)
@@ -40,11 +42,14 @@ class RLConfig(Pass1Config):
     eval_every: int = 10
     lora_rank: int = 32
     lora_alpha: int = 64
+    pairing_mode: PairingMode = "counterfactual"
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.algo not in ALGORITHMS:
             raise ValueError(f"unknown algorithm {self.algo!r}")
+        if self.pairing_mode not in PAIRING_MODES:
+            raise ValueError(f"unknown pairing_mode {self.pairing_mode!r}")
         if self.candidates < 2:
             raise ValueError("GRPO requires at least two candidates")
         if min(
