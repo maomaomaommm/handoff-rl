@@ -31,22 +31,31 @@
      - **`handoff_grpo` (Step 80 / 160)**: **30.0% / 29.6%** (3+4-hop **28.4% / 30.7%**, 4-hop **30.8% / 35.9%** — doubled Base, beat `shared_grpo` on every slice by +13–14 items, beat LEAD-RL by +39 items / **+7.8 pp**!).
    - *(Note on `MuSiQue -> Qwen2.5-72B` run: 8B server accidentally ran with 131K YaRN instead of native 32K RoPE, tripling empty handoffs from 7.8% → 22.2%; if revisiting 72B on MuSiQue, feed the clean 32K `handoffs.jsonl` from `eval_musique_transfer32b` directly.)*
 
-### C. Key Algorithmic Discovery & Fix from $K=8$ Width Scaling (`commit 62460d4`)
-- In the initial $K=8$ run (`pairing_mode="latin"`, simultaneous shuffling of all 8 workers with $P=3$ + `--normalize-std`), `handoff_grpo` dropped (`24.6%` vs `shared_grpo` `25.4%` on 32B) and bloated visible reports to `27.4 tokens`.
-- **Root cause**: At $K=8$, 5–6 out of 8 workers hold pure distractors (true causal effect = 0). Simultaneous shuffling across all 8 workers confounded candidate $m$ vs $m'$ with changing teammates; `--normalize-std` amplified that teammate-confounding variance into full `±1~2` fake gradients on all 6 distractor workers.
-- **Clean fix (`commit 62460d4`)**: Restored original **Common-Teammate Counterfactual Attribution (`--pairing-mode counterfactual`, default)**: for each of $P$ anchor teams, hold teammates $h_{-i}^{(p)}$ strictly fixed while varying $h_i^{(1..M)}$ (deduplicated evaluations $\le P(1 + K(M-1))$). Distractor workers now get integer-exact constant totals → **exact `0.0` advantage & 0 false gradient**.
+### C. Key Algorithmic Discovery & Verification from $K=8$ Width Scaling (`commit 62460d4`)
+- In the initial $K=8$ run (`pairing_mode="latin"`, simultaneous shuffling of all 8 workers with $P=3$ + `--normalize-std`), `handoff_grpo` dropped (`24.60%` vs `shared_grpo` `25.40%` on 32B) and bloated visible reports to `27.44 tokens`.
+- **Root cause**: At $K=8$, ~5–6 out of 8 workers hold only distractor paragraphs. Simultaneous shuffling confounded candidate $m$ vs $m'$ with changing teammates (`50.97%` of distractor worker groups received non-zero task-reward advantages).
+- **Clean fix (`commit 62460d4`) & Verified $K=8$ Results (`handoff_grpo_cf`, `--pairing-mode counterfactual --rounds 2`, 120 steps)**:
+  - **Mechanism verified**: Across 9,308 worker groups without annotated supporting paragraphs, non-zero task-reward signal groups dropped from **50.97%** (`Latin`, 4,744) / **41.50%** (`Shared`) / **41.41%** (`Judge-gated`) down to **18.21%** (`Handoff CF`, 1,695) — a **−32.76 pp** elimination of teammate-confounding noise (the remaining 18.21% under strictly fixed teammates & greedy orchestrator reflects true causal distraction/abstention impact).
+  - **Negligible wall-clock overhead**: Evaluating 114 deduplicated counterfactual teams vs 24 Latin teams added only **+16 min (+5.8%)** over 120 steps (`4h56m` vs `4h40m`) thanks to vLLM prefix caching.
+  - **Bloat eliminated**: Visible report length compressed from `27.44` (`Latin`) back to **`22.93` tokens** (`2.28%` empty rate).
+  - **#1 on $K=8 \to$ `Qwen3-32B` Zero-Shot Transfer (500 test items, Step 120)**:
+    - `Base`: **89/500 (17.80%)** | 3+4-hop: **29/218 (13.30%)** | 4-hop: **11/78 (14.10%)**
+    - `Judge-gated`: **111/500 (22.20%)** | 3+4-hop: **41/218 (18.81%)** | 4-hop: **16/78 (20.51%)**
+    - `Handoff Latin`: **123/500 (24.60%)** | 3+4-hop: **56/218 (25.69%)** | 4-hop: **16/78 (20.51%)**
+    - `Shared`: **127/500 (25.40%)** | 3+4-hop: **56/218 (25.69%)** | 4-hop: **19/78 (24.36%)**
+    - **`Handoff CF`**: **132/500 (26.40%)** | 3+4-hop: **62/218 (28.44%, +2.75 pp over Shared & Latin, +9.63 pp over Judge-gated)** | 4-hop: **24/78 (30.77% at s80) / 22/78 (28.21% at s120)**.
+  - *(Candid note: Across all algorithms on static 20-paragraph `MuSiQue`, $K=8$ remains below $K=4$ [`26.4%` vs `29.0%–30.0%`] because splitting fixed short paragraphs twice as thin adds zero external evidence while halving intra-worker bridge co-occurrence and doubling distractor notes. Thus $K=8$ serves cleanly as our High-Distractor Stress Test & Counterfactual-vs-Latin Attribution Ablation.)*
 
 ---
 
-## 2. Currently Running / Next Immediate Tasks for ICML (Target: 70%+ Accept Bar)
+## 2. Next Immediate Tasks for ICML (Target: 70%+ Accept Bar)
 
-1. **[IN FLIGHT / NEXT ON SERVER] Verify `handoff_grpo_cf` (`--pairing-mode counterfactual --rounds 2`) on $K=8$ (`MuSiQue`)**:
-   - Single run (`outputs/rl_musique_k8_think/handoff_grpo_cf`, 120 steps + 32B transfer), comparing directly against already-completed `shared_grpo` (`25.4%`), `judge_gated_grpo` (`22.2%`), and confounded `latin` (`24.6%`).
-2. **[PRIORITY 1 — MUST-HAVE FOR ICML] True Tool-Use Search Exploration Benchmark (`BrowseComp-Plus` / Local Wiki Search on `FRAMES` or `2Wiki`)**:
-   - Build local search tool exploration stage (`Rollout & Freeze` real multi-step search traces $E_1 \dots E_K$ into JSONL), then run `handoff_grpo` (counterfactual) vs `shared_grpo` vs `judge_gated_grpo` vs `32B Distillation SFT`. Directly substantiates the "expensive tool exploration vs cheap handoff resampling" claim.
-3. **[PRIORITY 2] Strong-Teacher Distillation SFT Baseline + Core Ablations**:
-   - Distill `Qwen3-32B` single-doc summaries into `Qwen3-8B` LoRA SFT.
-   - Bandwidth Pareto curve ($B \in \{32, 64, 128, 256\}$ vs `Raw Dump`) & $P \in \{1, 2, 3\}$ ablation (`counterfactual` vs `latin`).
+1. **[PRIORITY 1 — MUST-HAVE FOR ICML] True Tool-Use Search Exploration Benchmark (`BrowseComp-Plus` / Local Wiki Search on `FRAMES` or `2Wiki`)**:
+   - Build Stage 0 local search tool exploration (`Rollout & Freeze` real multi-step search traces $E_1 \dots E_K$ into JSONL + log tool exploration wall-clock cost), run Stage 1 Diagnostic, then run Stage 2 RL (`Handoff CF` vs `Shared` vs `Judge-gated` vs `32B Distillation SFT`). Directly proves the "expensive tool exploration vs cheap handoff resampling" claim.
+2. **[PRIORITY 2] Complete Main-Table Baselines (`Loong` `Judge-gated` + `Handoff CF` + Strong-Teacher `32B Distillation SFT` across benchmarks) + Core Ablations**:
+   - Distill `Qwen3-32B` single-doc summaries into `Qwen3-8B` LoRA SFT (`scripts/train_sft.py`).
+   - Run `Handoff CF` & `Judge-gated` on `Loong` so `Loong`, `MuSiQue`, and `Tool-Search` all have full 5-way comparison (`Base`, `32B SFT`, `Shared`, `Judge-gated`, `Handoff CF`).
+   - Bandwidth Pareto curve ($B \in \{32, 64, 128, 256\}$ vs `Raw Dump`) & $P \in \{1, 2, 3\}$ ablation.
 4. **[PRIORITY 3] Statistical Rigor & Second Backbone + Behavioral Diagnostic**:
    - 3 seeds (`mean ± std`) on main table + 2nd worker backbone (`Qwen3-4B` or `Llama-3.1-8B`).
    - Query-Adaptive Evidence Selection diagnostic (same document bundle, two different downstream questions → quantify dynamic evidence switching).

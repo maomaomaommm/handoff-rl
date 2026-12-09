@@ -143,7 +143,7 @@ class GRPOTrainer:
         self.config = config
         self.model = model
         self.output_dir = output_dir.resolve()
-        self.adapter = WorkerAdapter(client, collector.base_model)
+        self.adapter = WorkerAdapter(client, self.model)
         self.collector = collector
         self.evaluator = evaluator
         self.client_settings = client_settings or {}

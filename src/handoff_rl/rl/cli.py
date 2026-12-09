@@ -56,6 +56,10 @@ def add_common_args(parser: argparse.ArgumentParser, *, training: bool) -> None:
     parser.add_argument("--base-url", type=api_url, default="http://localhost:8000/v1")
     parser.add_argument("--model", default="Qwen/Qwen3-8B", help="Base worker model served by vLLM")
     parser.add_argument("--api-key", help="Defaults to OPENAI_API_KEY or EMPTY")
+    parser.add_argument("--orchestrator-base-url", type=api_url, help="Defaults to --base-url")
+    parser.add_argument("--orchestrator-model", help="Defaults to --model")
+    parser.add_argument("--orchestrator-api-key", help="Defaults to ORCHESTRATOR_API_KEY or the same-endpoint key")
+    parser.add_argument("--orchestrator-disable-thinking", action=argparse.BooleanOptionalAction)
     parser.add_argument("--concurrency", type=int, default=64)
     parser.add_argument("--eval-mode", choices=("judge", "exact"), default="judge")
     parser.add_argument("--judge-base-url", type=api_url, help="Defaults to --base-url")
@@ -105,17 +109,15 @@ def make_clients(
         stack.push_async_callback(client.close)
         return client
 
-    worker_thinking = bool(getattr(args, "worker_thinking", False))
+    worker_thinking = args.worker_thinking
     worker = create(args.base_url, args.model, base_key, disable_thinking=not worker_thinking)
-    orchestrator_url = getattr(args, "orchestrator_base_url", None) or args.base_url
-    orchestrator_model = getattr(args, "orchestrator_model", None) or args.model
+    orchestrator_url = args.orchestrator_base_url or args.base_url
+    orchestrator_model = args.orchestrator_model or args.model
     separate_orchestrator = orchestrator_url != args.base_url or orchestrator_model != args.model
-    orchestrator_key = (args.orchestrator_api_key or os.environ.get("ORCHESTRATOR_API_KEY")) if hasattr(
-        args, "orchestrator_api_key",
-    ) else None
-    disable_thinking = getattr(args, "orchestrator_disable_thinking", None)
+    orchestrator_key = args.orchestrator_api_key or os.environ.get("ORCHESTRATOR_API_KEY")
+    disable_thinking = args.orchestrator_disable_thinking
     if disable_thinking is None:
-        disable_thinking = not separate_orchestrator
+        disable_thinking = True
     orchestrator = worker
     if (
         separate_orchestrator or disable_thinking != (not worker_thinking)
@@ -124,7 +126,7 @@ def make_clients(
         key = orchestrator_key or (base_key if orchestrator_url == args.base_url else "EMPTY")
         orchestrator = create(orchestrator_url, orchestrator_model, key, disable_thinking=disable_thinking)
     settings: dict[str, object] = {
-        "worker": {"url": args.base_url, "model": args.model, "disable_thinking": True},
+        "worker": {"url": args.base_url, "model": args.model, "disable_thinking": not worker_thinking},
         "orchestrator": {"url": orchestrator_url, "model": orchestrator_model, "disable_thinking": disable_thinking},
     }
     judge = None

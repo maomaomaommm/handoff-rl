@@ -10,7 +10,7 @@ from typing import Any, Callable, Sequence
 from ..checkpoint import ExampleCheckpoint, example_fingerprint, gather
 from ..data.partition import partition_documents
 from ..data.types import MultiDocExample
-from ..llm.client import ChatResult, LLMClient, Message
+from ..llm.client import ChatResult, LLMClient, Message, strip_thinking
 from .evaluator import Evaluator
 from .matching import make_pairings, marginal_advantages
 from .prompts import orchestrator_messages, raw_messages, worker_messages
@@ -45,17 +45,20 @@ class DiagnosticRunner:
     def __init__(
         self, client: LLMClient, evaluator: Evaluator, config: RunConfig, output_dir: Path, *,
         parallel_examples: int = 64, client_settings: dict[str, object] | None = None,
+        orchestrator: LLMClient | None = None, worker_thinking: bool = False,
     ) -> None:
         if parallel_examples < 1:
             raise ValueError("parallel_examples must be positive")
         self.client = client
+        self.orchestrator = client if orchestrator is None else orchestrator
+        self.worker_thinking = worker_thinking
         self.evaluator = evaluator
         self.config = config
         self.output_dir = output_dir
         self.parallel_examples = parallel_examples
         self.settings = {
             "schema_version": 1,
-            "diagnostic": asdict(config),
+            "diagnostic": {**asdict(config), **({"worker_thinking": True} if worker_thinking else {})},
             "evaluation": {
                 "mode": evaluator.mode, "score_100": evaluator.score_100, "max_tokens": evaluator.max_tokens,
             },
@@ -137,7 +140,7 @@ class DiagnosticRunner:
             if raw_usage["overflow"]:
                 raw = save(1, {**raw_usage, "answer": "", "answer_usage": None})
             else:
-                answer = await self.client.complete(raw_prompt, max_tokens=config.answer_tokens)
+                answer = await self.orchestrator.complete(raw_prompt, max_tokens=config.answer_tokens)
                 raw = save(1, {**raw_usage, "answer": answer.choices[0].text, "answer_usage": asdict(answer)})
         if samples is None:
             rng = random.Random(f"{config.seed}:{example.example_id}:handoffs")
@@ -161,7 +164,7 @@ class DiagnosticRunner:
         return save(4, await self._evaluate(example, default["answer"], raw, paired))
 
     async def _check_raw_context(self, example_id: str, messages: list[Message]) -> dict[str, Any]:
-        usage = await self.client.count_prompt(messages)
+        usage = await self.orchestrator.count_prompt(messages)
         limit = min(usage.context_limit, self.config.max_context_tokens or usage.context_limit)
         overflow = usage.tokens + self.config.answer_tokens > limit
         return {
@@ -172,7 +175,9 @@ class DiagnosticRunner:
         }
 
     async def _answer(self, example: MultiDocExample, handoffs: Sequence[str]) -> ChatResult:
-        return await self.client.complete(
+        if self.worker_thinking:
+            handoffs = [strip_thinking(handoff) for handoff in handoffs]
+        return await self.orchestrator.complete(
             orchestrator_messages(example, handoffs), max_tokens=self.config.answer_tokens,
         )
 

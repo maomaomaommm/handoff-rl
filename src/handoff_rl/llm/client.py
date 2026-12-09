@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class Message(TypedDict):
-    role: Literal["system", "user"]
+    role: Literal["system", "user", "assistant"]
     content: str
 
 
@@ -40,6 +40,7 @@ class LLMClient(Protocol):
     async def complete(
         self, messages: list[Message], *, max_tokens: int, temperature: float = 0.0,
         n: int = 1, seed: int | None = None, model: str | None = None,
+        stop: Sequence[str] | None = None,
     ) -> ChatResult: ...
 
     async def count_prompt(self, messages: list[Message], *, model: str | None = None) -> PromptUsage: ...
@@ -79,6 +80,7 @@ class VLLMClient:
     async def complete(
         self, messages: list[Message], *, max_tokens: int, temperature: float = 0.0,
         n: int = 1, seed: int | None = None, model: str | None = None,
+        stop: Sequence[str] | None = None,
     ) -> ChatResult:
         model = self._model if model is None else model
         extra_body: dict[str, object] = {}
@@ -87,11 +89,13 @@ class VLLMClient:
         if n > 1:
             # For batched choices, usage reports only the aggregate completion length.
             extra_body["top_logprobs"] = 0
+        stop_kwargs = {} if stop is None else {"stop": list(stop)}
         async with self._semaphore:
             response = await self._client.chat.completions.create(
                 model=model, messages=cast("list[ChatCompletionMessageParam]", messages),
                 max_tokens=max_tokens, temperature=temperature, n=n, seed=seed,
                 logprobs=n > 1, extra_body=extra_body or None,
+                **stop_kwargs,
             )
         usage = response.usage
         choices = []
@@ -146,6 +150,7 @@ class ChatRequest:
     n: int
     seed: int | None
     model: str | None = None
+    stop: tuple[str, ...] | None = None
 
 
 class MockLLMClient:
@@ -164,14 +169,20 @@ class MockLLMClient:
     async def complete(
         self, messages: list[Message], *, max_tokens: int, temperature: float = 0.0,
         n: int = 1, seed: int | None = None, model: str | None = None,
+        stop: Sequence[str] | None = None,
     ) -> ChatResult:
-        request = ChatRequest(messages, max_tokens, temperature, n, seed, self._model if model is None else model)
+        request = ChatRequest(
+            messages, max_tokens, temperature, n, seed, self._model if model is None else model,
+            None if stop is None else tuple(stop),
+        )
         self.requests.append(request)
         response = self._respond(request)
         items = await response if inspect.isawaitable(response) else response
         if len(items) != n:
             raise ValueError(f"mock returned {len(items)} choices, expected {n}")
         choices = tuple(Completion(item, len(item.split()), "stop") if isinstance(item, str) else item for item in items)
+        if request.stop:
+            choices = tuple(self._apply_stop(choice, request.stop) for choice in choices)
         counts = [choice.tokens for choice in choices]
         total = None if None in counts else sum(count for count in counts if count is not None)
         return ChatResult(choices, self._prompt_tokens(messages), total)
@@ -189,6 +200,14 @@ class MockLLMClient:
     async def unload_lora_adapter(self, name: str) -> None:
         del self.adapters[name]
         self.adapter_events.append(("unload", name))
+
+    @staticmethod
+    def _apply_stop(choice: Completion, stop: tuple[str, ...]) -> Completion:
+        end = min((index for marker in stop if (index := choice.text.find(marker)) >= 0), default=None)
+        if end is None:
+            return choice
+        text = choice.text[:end]
+        return Completion(text, len(text.split()) if choice.tokens is not None else None, "stop")
 
     @staticmethod
     def _prompt_tokens(messages: list[Message]) -> int:

@@ -12,17 +12,13 @@ from handoff_rl.rl.config import Pass1Config
 from handoff_rl.rl.eval_pass1 import Pass1Evaluator
 from handoff_rl.rl.rollout import WorkerAdapter
 
-from handoff_rl.rl.cli import add_common_args, api_url, load_examples, make_clients
+from handoff_rl.rl.cli import add_common_args, load_examples, make_clients
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate one greedy handoff per worker on held-out examples.")
     add_common_args(parser, training=False)
     parser.add_argument("--adapter-path", type=Path, help="PEFT adapter directory; omit for the base worker")
-    parser.add_argument("--orchestrator-base-url", type=api_url)
-    parser.add_argument("--orchestrator-model")
-    parser.add_argument("--orchestrator-api-key", help="Defaults to ORCHESTRATOR_API_KEY or the same-endpoint key")
-    parser.add_argument("--orchestrator-disable-thinking", action=argparse.BooleanOptionalAction)
     return parser
 
 

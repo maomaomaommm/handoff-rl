@@ -59,6 +59,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", help="Defaults to OPENAI_API_KEY or EMPTY")
     parser.add_argument("--disable-thinking", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--strip-thinking", action="store_true", help="Remove Qwen-style thinking tags from generated text")
+    parser.add_argument("--worker-thinking", action="store_true", help="Enable thinking for worker handoffs")
+    parser.add_argument("--orchestrator-base-url", type=_base_url, help="Defaults to --base-url")
+    parser.add_argument("--orchestrator-model", help="Defaults to --model")
+    parser.add_argument("--orchestrator-api-key", help="Defaults to ORCHESTRATOR_API_KEY or the same-endpoint key")
+    parser.add_argument("--orchestrator-disable-thinking", action=argparse.BooleanOptionalAction)
 
     parser.add_argument("--eval-mode", choices=("judge", "exact"), default="judge")
     parser.add_argument("--judge-base-url", type=_base_url, help="Defaults to --base-url")
@@ -97,13 +102,31 @@ async def _run(args: argparse.Namespace) -> None:
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "EMPTY"
     semaphore = asyncio.Semaphore(args.concurrency)
     generation_settings = dict(
-        base_url=args.base_url, model=args.model, disable_thinking=args.disable_thinking,
+        base_url=args.base_url, model=args.model, disable_thinking=args.disable_thinking and not args.worker_thinking,
         strip_thinking_tags=args.strip_thinking,
     )
     settings: dict[str, object] = {"generation": generation_settings}
     async with AsyncExitStack() as stack:
         client = VLLMClient(api_key=api_key, semaphore=semaphore, retries=args.retries, **generation_settings)
         stack.push_async_callback(client.close)
+        orchestrator_url = args.orchestrator_base_url or args.base_url
+        orchestrator_key = args.orchestrator_api_key or os.environ.get("ORCHESTRATOR_API_KEY") or (
+            api_key if orchestrator_url == args.base_url else "EMPTY"
+        )
+        orchestrator_settings = dict(
+            base_url=orchestrator_url, model=args.orchestrator_model or args.model,
+            disable_thinking=(args.disable_thinking if args.orchestrator_disable_thinking is None
+                              else args.orchestrator_disable_thinking),
+            strip_thinking_tags=args.strip_thinking,
+        )
+        orchestrator = client
+        if orchestrator_settings != generation_settings:
+            settings["orchestrator"] = orchestrator_settings
+        if orchestrator_settings != generation_settings or orchestrator_key != api_key:
+            orchestrator = VLLMClient(
+                api_key=orchestrator_key, semaphore=semaphore, retries=args.retries, **orchestrator_settings,
+            )
+            stack.push_async_callback(orchestrator.close)
         judge = None
         if args.eval_mode == "judge":
             judge_url = args.judge_base_url or args.base_url
@@ -125,6 +148,7 @@ async def _run(args: argparse.Namespace) -> None:
         evaluator = Evaluator(args.eval_mode, judge, score_100=args.judge_score_100, max_tokens=args.judge_max_tokens)
         runner = DiagnosticRunner(
             client, evaluator, config, args.output_dir, parallel_examples=args.concurrency, client_settings=settings,
+            orchestrator=orchestrator, worker_thinking=args.worker_thinking,
         )
         try:
             from tqdm import tqdm
