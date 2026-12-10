@@ -11,23 +11,22 @@ from pathlib import Path
 
 from handoff_rl.data.generic_jsonl import read_jsonl
 from handoff_rl.llm.client import VLLMClient
-from handoff_rl.rl.cli import api_url
-from handoff_rl.search import BM25Retriever, ExploreConfig, SearchExplorer, load_corpus_jsonl
-from handoff_rl.search.bm25 import INDEX_METADATA
+from handoff_rl.rl.cli import add_worker_disable_thinking_arg, api_url, worker_disables_thinking
+from handoff_rl.search import ExploreConfig, SearchExplorer
+from handoff_rl.search.cli import add_retriever_args, load_retriever as _retriever
 
 
 def _parser() -> argparse.ArgumentParser:
     defaults = ExploreConfig()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--queries", type=Path, required=True, help="Query-only or generic JSONL")
-    parser.add_argument("--index-dir", type=Path, help="Load an index here or save one built from --corpus")
-    parser.add_argument("--corpus", type=Path, help="Corpus JSONL for building or verifying an index")
-    parser.add_argument("--backend", choices=("auto", "bm25s", "python"), default="auto")
+    add_retriever_args(parser)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--base-url", type=api_url, default="http://localhost:8000/v1")
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
     parser.add_argument("--api-key", help="Defaults to OPENAI_API_KEY or EMPTY")
     parser.add_argument("--worker-thinking", action="store_true")
+    add_worker_disable_thinking_arg(parser)
     parser.add_argument("--orchestrator-base-url", type=api_url, help="Defaults to --base-url")
     parser.add_argument("--orchestrator-model", help="Defaults to --model")
     parser.add_argument("--orchestrator-api-key", help="Defaults to ORCHESTRATOR_API_KEY or the same-endpoint key")
@@ -43,17 +42,6 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _retriever(args: argparse.Namespace) -> BM25Retriever:
-    if args.index_dir and (args.index_dir / INDEX_METADATA).is_file():
-        return BM25Retriever.load(args.index_dir, args.corpus)
-    if not args.corpus:
-        raise ValueError("provide a saved --index-dir or a --corpus to build an index")
-    retriever = BM25Retriever(load_corpus_jsonl(args.corpus), backend=args.backend)
-    if args.index_dir:
-        retriever.save(args.index_dir)
-    return retriever
-
-
 async def _run(args: argparse.Namespace) -> None:
     if args.concurrency < 1:
         raise ValueError("concurrency must be positive")
@@ -63,7 +51,7 @@ async def _run(args: argparse.Namespace) -> None:
     retriever = _retriever(args)
     semaphore = asyncio.Semaphore(args.concurrency)
     worker_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "EMPTY"
-    worker_settings = {"base_url": args.base_url, "model": args.model, "disable_thinking": not args.worker_thinking}
+    worker_settings = {"base_url": args.base_url, "model": args.model, "disable_thinking": worker_disables_thinking(args)}
     orchestrator_url = args.orchestrator_base_url or args.base_url
     orchestrator_settings = {
         "base_url": orchestrator_url, "model": args.orchestrator_model or args.model,

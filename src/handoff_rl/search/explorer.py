@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import random
 import re
@@ -10,14 +9,14 @@ from dataclasses import asdict, dataclass
 from itertools import chain, count
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Iterable, Mapping, Sequence, TypedDict
+from typing import Any, Callable, Mapping, Sequence, TypedDict
 from uuid import uuid4
 
 from ..checkpoint import ExampleCheckpoint, atomic_write, check_settings, gather
-from ..data.generic_jsonl import optional_int
 from ..data.types import DocumentItem, MultiDocExample
 from ..llm.client import LLMClient, Message, strip_thinking
 from .bm25 import BM25Retriever, format_hits
+from .common import elapsed, normalized_titles, query_fingerprint, query_row
 
 _BULLET = re.compile(r"^[^\S\n]*(?:\d+[.)]|[-*+•])[^\S\n]+(.+)$", re.MULTILINE)
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -114,38 +113,6 @@ class _Turn(TypedDict):
     formatted_hits: str
 
 
-def _query_row(example: Mapping[str, Any] | MultiDocExample) -> dict[str, Any]:
-    if isinstance(example, MultiDocExample):
-        return _query_row({
-            "example_id": example.example_id, "question": example.question, "answer": example.answer,
-            "task": example.task, "level": example.level, "set": example.set_id,
-            "instruction": example.instruction, "prompt_template": example.prompt_template,
-        })
-    example_id = example.get("example_id", example.get("id"))
-    if type(example_id) not in (str, int) or not str(example_id).strip():
-        raise ValueError("an example_id or id is required")
-    row = {
-        "example_id": str(example_id),
-        "question": example.get("question"),
-        "answer": example.get("answer"),
-        "task": example.get("task", example.get("type", "generic")),
-        "level": optional_int(example.get("level")),
-        "instruction": example.get("instruction", ""),
-        "prompt_template": example.get("prompt_template", ""),
-        "metadata": example.get("metadata", {}),
-    }
-    for field in ("question", "task", "instruction", "prompt_template"):
-        if not isinstance(row[field], str):
-            raise ValueError(f"{example_id}: {field} must be a string")
-    if not row["question"].strip() or "answer" not in example or not isinstance(row["metadata"], dict):
-        raise ValueError(f"{example_id}: expected a nonempty question, an answer, and object metadata")
-    if example.get("set") is not None:
-        row["set"] = optional_int(example["set"])
-    if not row["prompt_template"]:
-        del row["prompt_template"]
-    return row
-
-
 class SearchExplorer:
     def __init__(
         self, worker_client: LLMClient, retriever: BM25Retriever, config: ExploreConfig, output_dir: Path, *,
@@ -169,7 +136,7 @@ class SearchExplorer:
         self, examples: Sequence[Mapping[str, Any] | MultiDocExample], *,
         on_example: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        rows = [_query_row(example) for example in examples]
+        rows = [query_row(example) for example in examples]
         if not rows or len({row["example_id"] for row in rows}) != len(rows):
             raise ValueError("expected a nonempty selection with unique example IDs")
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -191,9 +158,7 @@ class SearchExplorer:
         pending = []
         for row in rows:
             example_id = row["example_id"]
-            fingerprint = hashlib.sha256(json.dumps(
-                row, ensure_ascii=False, sort_keys=True,
-            ).encode("utf-8")).hexdigest()
+            fingerprint = query_fingerprint(row)
             plan = plans.get(example_id, fingerprint)
             trace = traces.get(example_id, fingerprint)
             if trace is not None and plan is None:
@@ -316,29 +281,13 @@ def _freeze(row: dict[str, Any], plan: dict[str, Any], trace: dict[str, Any]) ->
     }
 
 
-def _elapsed(timings: Iterable[tuple[str, float, float]]) -> float:
-    # Merge overlapping stage intervals so parallel examples count only once.
-    elapsed, end, previous_run = 0.0, 0.0, None
-    for run_id, start, stop in sorted(timings):
-        elapsed += max(0.0, stop - (max(start, end) if run_id == previous_run else start))
-        end = max(end, stop) if run_id == previous_run else stop
-        previous_run = run_id
-    return elapsed
-
-
-def _normalized_titles(titles: object) -> set[str]:
-    if not isinstance(titles, (list, tuple)):
-        return set()
-    return {title.strip().casefold() for title in titles if isinstance(title, str) and title.strip()}
-
-
 def _metrics(
     rows: list[dict[str, Any]], plans: ExampleCheckpoint, traces: ExampleCheckpoint, run_id: str,
 ) -> dict[str, int | float | None]:
     timings = [
         checkpoint.rows[row["example_id"]]["timing"] for row in rows for checkpoint in (plans, traces)
     ]
-    elapsed = _elapsed(timings)
+    wall_seconds = elapsed(timings)
     workers = sum(len(row["documents"]) for row in rows)
     metadata = [row["metadata"] for row in rows]
     count = len(metadata)
@@ -346,11 +295,11 @@ def _metrics(
     chars = sum(item["trace_chars"] for item in metadata)
     evaluated = any_hits = all_hits = split_eligible = split_hits = 0
     for item in metadata:
-        gold = _normalized_titles(item.get("gold_titles"))
+        gold = normalized_titles(item.get("gold_titles"))
         if not gold:
             continue
         evaluated += 1
-        by_worker = [gold & _normalized_titles(titles) for titles in item["worker_hit_titles"]]
+        by_worker = [gold & normalized_titles(titles) for titles in item["worker_hit_titles"]]
         retrieved = set().union(*by_worker)
         any_hits += bool(retrieved)
         all_hits += retrieved == gold
@@ -359,9 +308,9 @@ def _metrics(
             split_hits += retrieved not in by_worker
     return {
         "examples": count,
-        "wall_clock_seconds": elapsed,
-        "newly_explored_wall_clock_seconds": _elapsed(timing for timing in timings if timing[0] == run_id),
-        "seconds_per_example": elapsed / count,
+        "wall_clock_seconds": wall_seconds,
+        "newly_explored_wall_clock_seconds": elapsed(timing for timing in timings if timing[0] == run_id),
+        "seconds_per_example": wall_seconds / count,
         "plan_clean_parse_rate": sum(item["plan_parsed_cleanly"] for item in metadata) / count,
         "avg_search_calls_per_example": calls / count,
         "avg_search_calls_per_worker": calls / workers,

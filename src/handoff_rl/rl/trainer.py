@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import random
-from contextlib import ExitStack, nullcontext
+from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
@@ -12,12 +12,12 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Sequence
 from uuid import uuid4
 
-from ..checkpoint import atomic_write, check_settings, example_fingerprint
+from ..checkpoint import atomic_write, check_settings, example_fingerprint, output_lock, sync_directory
 from ..data.splits import validate_disjoint
 from ..data.types import MultiDocExample
 from ..llm.client import LoRAClient
-from .config import RLConfig
-from .eval_pass1 import Pass1Evaluator
+from .config import RLConfig, TrainingConfig
+from .eval_pass1 import Pass1Evaluator, Pass1Result
 from .loss import (
     EncodedHandoff, HandoffTokenizer, build_completion_policy, completion_logprobs,
     encode_completion, encode_prompt, grpo_loss,
@@ -29,12 +29,13 @@ if TYPE_CHECKING:
     from peft import PeftModel
     from torch.nn import Module
     from torch.optim import Optimizer
+    from .lead_only import LeadOnlyConfig
 
 LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
 
 def training_batch(
-    examples: Sequence[MultiDocExample], step: int, config: RLConfig,
+    examples: Sequence[MultiDocExample], step: int, config: RLConfig | TrainingConfig,
 ) -> list[MultiDocExample]:
     size = config.batch_size * config.gradient_accumulation_steps
     batches = (len(examples) + size - 1) // size
@@ -45,7 +46,16 @@ def training_batch(
 
 
 def encode_rollouts(
-    rollouts: Sequence[Rollout], tokenizer: HandoffTokenizer, config: RLConfig,
+    rollouts: Sequence[Rollout], tokenizer: HandoffTokenizer, config: RLConfig, *, disable_thinking: bool = True,
+) -> tuple[list[EncodedHandoff], dict[str, int | float]]:
+    thinking = config.worker_thinking if config.worker_thinking or disable_thinking else None
+    return encode_grpo_rollouts(rollouts, tokenizer, max_prompt_tokens=config.max_train_prompt_tokens,
+                                token_budget=config.handoff_tokens, enable_thinking=thinking)
+
+
+def encode_grpo_rollouts(
+    rollouts: Sequence[Rollout], tokenizer: HandoffTokenizer, *, max_prompt_tokens: int,
+    token_budget: int, enable_thinking: bool | None,
 ) -> tuple[list[EncodedHandoff], dict[str, int | float]]:
     prompts: dict[tuple[str, int], tuple[int, ...]] = {}
     encoded = []
@@ -56,14 +66,14 @@ def encode_rollouts(
         for sample in rollout.samples:
             key = (rollout.example_id, sample.metadata["worker_index"])
             if key not in prompts:
-                prompts[key] = encode_prompt(tokenizer, sample.prompt_messages, enable_thinking=config.worker_thinking)
+                prompts[key] = encode_prompt(tokenizer, sample.prompt_messages, enable_thinking=enable_thinking)
             prompt = prompts[key]
-            if len(prompt) > config.max_train_prompt_tokens:
+            if len(prompt) > max_prompt_tokens:
                 skipped_prompt += 1
                 oversized_prompts.add(key)
                 continue
             completion = encode_completion(tokenizer, sample.completion_text, sample.metadata["finish_reason"])
-            if len(completion) > config.handoff_tokens:
+            if len(completion) > token_budget:
                 skipped_completion += 1
             elif not completion:
                 skipped_empty += 1
@@ -85,7 +95,7 @@ def encode_rollouts(
 def _update_policy(
     model: PeftModel, policy: Module, distributed_policy: Module, optimizer: Optimizer,
     local_samples: list[EncodedHandoff], dummy: EncodedHandoff | None, total_tokens: int,
-    config: RLConfig, device: torch.device, world_size: int,
+    config: RLConfig | LeadOnlyConfig, device: torch.device, world_size: int,
 ) -> dict[str, float]:
     import torch
     import torch.distributed as dist
@@ -132,21 +142,34 @@ def _update_policy(
     return {"loss": loss, "kl": kl}
 
 
-class GRPOTrainer:
+class LoRATrainer(ABC):
     def __init__(
-        self, config: RLConfig, *, model: str, output_dir: Path, client: LoRAClient,
-        collector: RolloutCollector, evaluator: Pass1Evaluator,
+        self, config: RLConfig | TrainingConfig, *, model: str, output_dir: Path, client: LoRAClient,
         client_settings: dict[str, object] | None = None,
     ) -> None:
-        if evaluator.orchestrator_model != collector.base_model or evaluator.config != config.pass1:
-            raise ValueError("periodic evaluation must use the frozen base and training handoff protocol")
         self.config = config
         self.model = model
         self.output_dir = output_dir.resolve()
         self.adapter = WorkerAdapter(client, self.model)
-        self.collector = collector
-        self.evaluator = evaluator
         self.client_settings = client_settings or {}
+
+    async def _prepare(self, train: Sequence[MultiDocExample]) -> None:
+        pass
+
+    @abstractmethod
+    async def _collect_training(
+        self, examples: Sequence[MultiDocExample], tokenizer: HandoffTokenizer, step: int, policy_id: str,
+    ) -> tuple[list[EncodedHandoff], dict[str, int | float]]: ...
+
+    @abstractmethod
+    def _optimize(
+        self, model: PeftModel, policy: Module, distributed_policy: Module, optimizer: Optimizer,
+        samples: list[EncodedHandoff], dummy: EncodedHandoff | None, total_tokens: int,
+        device: torch.device, world_size: int,
+    ) -> dict[str, float]: ...
+
+    @abstractmethod
+    async def _evaluate(self, test: Sequence[MultiDocExample], path: Path, policy_id: str) -> Pass1Result: ...
 
     async def run(
         self, train: Sequence[MultiDocExample], test: Sequence[MultiDocExample], *, resume_from: Path | None = None,
@@ -171,17 +194,11 @@ class GRPOTrainer:
         if world_size > 1:
             dist.init_process_group("nccl", timeout=timedelta(hours=2))
         try:
-            with ExitStack() as stack:
+            with output_lock(self.output_dir) if rank == 0 else nullcontext():
                 config = self.config
                 checkpoint: list[Any] = [None]
                 settings = {}
                 if rank == 0:
-                    self.output_dir.mkdir(parents=True, exist_ok=True)
-                    lock = stack.enter_context((self.output_dir / ".lock").open("a"))
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError as error:
-                        raise ValueError(f"another trainer is using {self.output_dir}") from error
                     settings = self._settings(train, test, world_size)
                     checkpoint[0] = self._resume_checkpoint(resume_from)
                 if world_size > 1:
@@ -229,14 +246,14 @@ class GRPOTrainer:
                         if source is not None:
                             await self.adapter.swap(source)
                         await self._record_metrics(test, step, policy_id, history)
+                        if step < config.steps:
+                            await self._prepare(train)
                     for step in range(step + 1, config.steps + 1):
                         shards = None
                         if rank == 0:
-                            rollouts = await self.collector.collect(
-                                training_batch(train, step, config), step=step, worker_model=self.adapter.model,
-                                output_dir=self.output_dir / "rollouts" / f"step_{step:04d}", policy_id=policy_id,
+                            encoded, metrics = await self._collect_training(
+                                training_batch(train, step, config), tokenizer, step, policy_id,
                             )
-                            encoded, metrics = encode_rollouts(rollouts, tokenizer, config)
                             total_tokens = int(metrics["completion_tokens"])
                             # Empty ranks still participate in DDP's final gradient reduction.
                             dummy = EncodedHandoff(encoded[0].prompt_ids[:1], encoded[0].completion_ids[:1], 0.0) if encoded else None
@@ -248,9 +265,9 @@ class GRPOTrainer:
                         else:
                             assert shards is not None
                             samples, dummy, total_tokens = shards[0]
-                        update = _update_policy(
+                        update = self._optimize(
                             model, policy, distributed_policy, optimizer, samples, dummy, total_tokens,
-                            config, device, world_size,
+                            device, world_size,
                         )
                         rng = (torch.get_rng_state(), torch.cuda.get_rng_state(device))
                         all_rng = [rng] * world_size if rank == 0 else None
@@ -279,9 +296,7 @@ class GRPOTrainer:
         return {
             "schema_version": 1, "model": self.model, "world_size": world_size,
             "config": {key: value for key, value in asdict(self.config).items() if key != "steps"},
-            "clients": self.client_settings, "base_model": self.collector.base_model,
-            "scoring": {"mode": self.collector.evaluator.mode, "max_tokens": self.collector.evaluator.max_tokens,
-                        "score_100": self.collector.evaluator.score_100},
+            "clients": self.client_settings,
             "train": {example.example_id: example_fingerprint(example) for example in train},
             "test": {example.example_id: example_fingerprint(example) for example in test},
         }
@@ -321,7 +336,14 @@ class GRPOTrainer:
             saved = Path(staging) / "checkpoint"
             model.save_pretrained(saved)
             torch.save(state, saved / "trainer_state.pt")
+            for root, _, files in os.walk(saved, topdown=False):
+                for name in files:
+                    with (Path(root) / name).open("rb") as source:
+                        os.fsync(source.fileno())
+                sync_directory(Path(root))
             saved.rename(checkpoint)
+            sync_directory(adapters)
+            sync_directory(self.output_dir)
         return checkpoint
 
     async def _record_metrics(
@@ -331,9 +353,51 @@ class GRPOTrainer:
         if not history:
             history.append({"step": 0})
         if step % self.config.eval_every == 0 or step == self.config.steps or path.exists():
-            result = await self.evaluator.run(
-                test, worker_model=self.adapter.model, output_dir=path,
-                policy_id=policy_id, client_settings=self.client_settings,
-            )
+            result = await self._evaluate(test, path, policy_id)
             history[-1].update(test_pass_at_1=result.accuracy, test_examples=result.examples)
         atomic_write(self.output_dir / "metrics.jsonl", "".join(json.dumps(row) + "\n" for row in history))
+
+
+class GRPOTrainer(LoRATrainer):
+    config: RLConfig
+
+    def __init__(
+        self, config: RLConfig, *, model: str, output_dir: Path, client: LoRAClient,
+        collector: RolloutCollector, evaluator: Pass1Evaluator,
+        client_settings: dict[str, object] | None = None,
+        worker_disable_thinking: bool = True,
+    ) -> None:
+        if evaluator.orchestrator_model != collector.base_model or evaluator.config != config.pass1:
+            raise ValueError("periodic evaluation must use the frozen base and training handoff protocol")
+        super().__init__(config, model=model, output_dir=output_dir, client=client, client_settings=client_settings)
+        self.collector = collector
+        self.evaluator = evaluator
+        self.worker_disable_thinking = worker_disable_thinking
+
+    async def _collect_training(
+        self, examples: Sequence[MultiDocExample], tokenizer: HandoffTokenizer, step: int, policy_id: str,
+    ) -> tuple[list[EncodedHandoff], dict[str, int | float]]:
+        rollouts = await self.collector.collect(
+            examples, step=step, worker_model=self.adapter.model,
+            output_dir=self.output_dir / "rollouts" / f"step_{step:04d}", policy_id=policy_id,
+        )
+        return encode_rollouts(rollouts, tokenizer, self.config, disable_thinking=self.worker_disable_thinking)
+
+    def _optimize(
+        self, model: PeftModel, policy: Module, distributed_policy: Module, optimizer: Optimizer,
+        samples: list[EncodedHandoff], dummy: EncodedHandoff | None, total_tokens: int,
+        device: torch.device, world_size: int,
+    ) -> dict[str, float]:
+        return _update_policy(model, policy, distributed_policy, optimizer, samples, dummy, total_tokens,
+                              self.config, device, world_size)
+
+    async def _evaluate(self, test: Sequence[MultiDocExample], path: Path, policy_id: str) -> Pass1Result:
+        return await self.evaluator.run(test, worker_model=self.adapter.model, output_dir=path,
+                                        policy_id=policy_id, client_settings=self.client_settings)
+
+    def _settings(
+        self, train: Sequence[MultiDocExample], test: Sequence[MultiDocExample], world_size: int,
+    ) -> dict[str, Any]:
+        scorer = self.collector.evaluator
+        return {**super()._settings(train, test, world_size), "base_model": self.collector.base_model,
+                "scoring": {"mode": scorer.mode, "max_tokens": scorer.max_tokens, "score_100": scorer.score_100}}

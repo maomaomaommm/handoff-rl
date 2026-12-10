@@ -22,6 +22,10 @@ class Pass1Config:
         if min(self.agents, self.handoff_tokens, self.answer_tokens) < 1:
             raise ValueError("agents and token budgets must be positive")
 
+    @property
+    def pass1(self) -> Pass1Config:
+        return Pass1Config(self.agents, self.handoff_tokens, self.answer_tokens, self.seed, self.worker_thinking)
+
 
 @dataclass(frozen=True)
 class RLConfig(Pass1Config):
@@ -66,6 +70,22 @@ class RLConfig(Pass1Config):
         if not 0 < self.clip_eps < 1:
             raise ValueError("clip_eps must be between zero and one")
 
-    @property
-    def pass1(self) -> Pass1Config:
-        return Pass1Config(self.agents, self.handoff_tokens, self.answer_tokens, self.seed, self.worker_thinking)
+
+@dataclass(frozen=True)
+class TrainingConfig(Pass1Config):
+    lr: float = RLConfig.lr
+    batch_size: int = 4
+    gradient_accumulation_steps: int = 4
+    steps: int = 125
+    max_train_prompt_tokens: int = RLConfig.max_train_prompt_tokens
+    eval_every: int = 25
+    lora_rank: int = RLConfig.lora_rank
+    lora_alpha: int = RLConfig.lora_alpha
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if min(self.batch_size, self.gradient_accumulation_steps, self.steps, self.max_train_prompt_tokens,
+               self.eval_every, self.lora_rank, self.lora_alpha) < 1:
+            raise ValueError("batch, step, prompt, evaluation, and LoRA settings must be positive")
+        if not isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("learning rate must be finite and positive")

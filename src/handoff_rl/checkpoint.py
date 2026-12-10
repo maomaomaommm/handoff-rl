@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Awaitable, Iterable, TypeVar
+from typing import Any, Awaitable, Iterable, Iterator, TypeVar
 
 from .data.types import MultiDocExample
 
@@ -35,6 +37,7 @@ class ExampleCheckpoint:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.rows: dict[str, dict[str, Any]] = {}
+        created = not path.exists()
         with path.open("a+b") as source:
             source.seek(0)
             while line := source.readline():
@@ -53,6 +56,8 @@ class ExampleCheckpoint:
                 if not line.endswith(b"\n"):
                     source.write(b"\n")
                     break
+        if created:
+            sync_directory(path.parent)
 
     def get(self, example_id: str, fingerprint: str) -> dict[str, Any] | None:
         row = self.rows.get(example_id)
@@ -69,8 +74,6 @@ class ExampleCheckpoint:
         self.rows[example_id] = row
         return row
 
-
-
 def check_settings(path: Path, settings: dict[str, Any]) -> None:
     text = json.dumps(settings, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
     if path.exists():
@@ -82,5 +85,28 @@ def check_settings(path: Path, settings: dict[str, Any]) -> None:
 
 def atomic_write(path: Path, text: str) -> None:
     temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as sink:
+        sink.write(text)
+        sink.flush()
+        os.fsync(sink.fileno())
     temporary.replace(path)
+    sync_directory(path.parent)
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def output_lock(path: Path) -> Iterator[None]:
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"another run is using {path}") from error
+        yield

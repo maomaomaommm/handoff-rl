@@ -83,7 +83,7 @@ def counterfactual_grpo(
     return values, advantages
 
 
-def _team_advantages(rewards: Sequence[int], normalize_std: bool) -> list[float]:
+def group_advantages(rewards: Sequence[int], *, normalize_std: bool = False) -> list[float]:
     if not rewards or any(reward not in (0, 1) for reward in rewards):
         raise ValueError("team rewards must be a nonempty sequence of binary scores")
     mean = sum(rewards) / len(rewards)
@@ -95,14 +95,14 @@ def shared_grpo(
 ) -> list[list[float]]:
     if agents < 1:
         raise ValueError("agents must be positive")
-    advantages = _team_advantages(rewards, normalize_std)
+    advantages = group_advantages(rewards, normalize_std=normalize_std)
     return [advantages.copy() for _ in range(agents)]
 
 
 def judge_gated_grpo(
     rewards: Sequence[int], utilities: Sequence[Sequence[int]], *, normalize_std: bool = False,
 ) -> list[list[float]]:
-    advantages = _team_advantages(rewards, normalize_std)
+    advantages = group_advantages(rewards, normalize_std=normalize_std)
     if not utilities or any(
         len(group) != len(rewards) or any(utility not in (0, 1) for utility in group)
         for group in utilities

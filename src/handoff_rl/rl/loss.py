@@ -15,7 +15,7 @@ class HandoffTokenizer(Protocol):
 
     def apply_chat_template(
         self, conversation: list[Message], *, tokenize: bool, add_generation_prompt: bool,
-        return_dict: bool, enable_thinking: bool,
+        return_dict: bool, **kwargs: bool,
     ) -> list[int]: ...
 
     def encode(self, text: str, *, add_special_tokens: bool) -> list[int]: ...
@@ -28,10 +28,19 @@ class EncodedHandoff:
     advantage: float
 
 
-def encode_prompt(tokenizer: HandoffTokenizer, messages: list[Message], *, enable_thinking: bool = False) -> tuple[int, ...]:
-    prompt = tuple(tokenizer.apply_chat_template(
-        messages, tokenize=True, add_generation_prompt=True, return_dict=False, enable_thinking=enable_thinking,
-    ))
+def encode_prompt(
+    tokenizer: HandoffTokenizer, messages: list[Message], *, enable_thinking: bool | None = False,
+) -> tuple[int, ...]:
+    kwargs = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
+    try:
+        ids = tokenizer.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=True, return_dict=False, **kwargs,
+        )
+    except TypeError:
+        if enable_thinking is not False:
+            raise
+        ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_dict=False)
+    prompt = tuple(ids)
     if not prompt:
         raise ValueError("the chat template returned an empty prompt")
     return prompt

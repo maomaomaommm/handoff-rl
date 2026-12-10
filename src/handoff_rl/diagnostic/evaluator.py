@@ -6,7 +6,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
-from ..data.types import MultiDocExample
+from ..data.types import MultiDocExample, Question
 from ..llm.client import LLMClient
 from .prompts import judge_messages
 
@@ -65,7 +65,7 @@ class Evaluator:
         self.max_tokens = max_tokens
         self._judge = judge
 
-    async def score(self, example: MultiDocExample, answer: str) -> Score:
+    async def score(self, example: MultiDocExample | Question, answer: str) -> Score:
         if self._judge is None or self.mode == "exact":
             return Score(exact_match(answer, example.answer))
         response = await self._judge.complete(

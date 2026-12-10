@@ -14,6 +14,7 @@ from handoff_rl.data.loong import load_loong
 from handoff_rl.diagnostic.evaluator import Evaluator
 from handoff_rl.diagnostic.runner import DiagnosticRunner, RunConfig
 from handoff_rl.llm.client import VLLMClient
+from handoff_rl.rl.cli import add_worker_disable_thinking_arg, worker_disables_thinking
 
 T = TypeVar("T")
 
@@ -60,6 +61,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-thinking", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--strip-thinking", action="store_true", help="Remove Qwen-style thinking tags from generated text")
     parser.add_argument("--worker-thinking", action="store_true", help="Enable thinking for worker handoffs")
+    add_worker_disable_thinking_arg(parser)
     parser.add_argument("--orchestrator-base-url", type=_base_url, help="Defaults to --base-url")
     parser.add_argument("--orchestrator-model", help="Defaults to --model")
     parser.add_argument("--orchestrator-api-key", help="Defaults to ORCHESTRATOR_API_KEY or the same-endpoint key")
@@ -102,7 +104,8 @@ async def _run(args: argparse.Namespace) -> None:
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or "EMPTY"
     semaphore = asyncio.Semaphore(args.concurrency)
     generation_settings = dict(
-        base_url=args.base_url, model=args.model, disable_thinking=args.disable_thinking and not args.worker_thinking,
+        base_url=args.base_url, model=args.model,
+        disable_thinking=worker_disables_thinking(args, default=args.disable_thinking),
         strip_thinking_tags=args.strip_thinking,
     )
     settings: dict[str, object] = {"generation": generation_settings}

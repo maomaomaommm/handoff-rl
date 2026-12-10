@@ -4,7 +4,7 @@ import json
 import re
 from typing import Sequence
 
-from ..data.types import DocumentItem, MultiDocExample
+from ..data.types import DocumentItem, MultiDocExample, Question
 from ..llm.client import Message
 
 WORKER = (
@@ -22,7 +22,7 @@ def transcript(documents: Sequence[DocumentItem]) -> str:
     return "\n\n".join(f"{doc.title}\n{doc.text}" if doc.title else doc.text for doc in documents)
 
 
-def _task(example: MultiDocExample, evidence: str) -> str:
+def task_text(example: MultiDocExample | Question, evidence: str) -> str:
     fields = {"question": example.question, "instruction": example.instruction, "docs": evidence}
     if example.prompt_template:
         prompt = re.sub(
@@ -37,25 +37,25 @@ def _task(example: MultiDocExample, evidence: str) -> str:
 def worker_messages(example: MultiDocExample, documents: Sequence[DocumentItem]) -> list[Message]:
     return [
         {"role": "system", "content": WORKER},
-        {"role": "user", "content": _task(example, transcript(documents))},
+        {"role": "user", "content": task_text(example, transcript(documents))},
     ]
 
 
 def orchestrator_messages(example: MultiDocExample, handoffs: Sequence[str]) -> list[Message]:
     evidence = "\n\n".join(f"Worker {index} handoff\n{text}" for index, text in enumerate(handoffs, 1))
-    return [{"role": "system", "content": ORCHESTRATOR}, {"role": "user", "content": _task(example, evidence)}]
+    return [{"role": "system", "content": ORCHESTRATOR}, {"role": "user", "content": task_text(example, evidence)}]
 
 
 def raw_messages(example: MultiDocExample) -> list[Message]:
     return [
         {"role": "system", "content": ORCHESTRATOR},
-        {"role": "user", "content": _task(example, transcript(example.documents))},
+        {"role": "user", "content": task_text(example, transcript(example.documents))},
     ]
 
 
-def judge_messages(example: MultiDocExample, answer: str, score_100: bool) -> list[Message]:
+def judge_messages(example: MultiDocExample | Question, answer: str, score_100: bool) -> list[Message]:
     payload = {
-        "task": _task(example, ""),
+        "task": task_text(example, ""),
         "reference": example.answer,
         "prediction": answer,
     }

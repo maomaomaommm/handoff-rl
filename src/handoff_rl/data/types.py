@@ -4,6 +4,14 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class Question:
+    question: str
+    answer: object
+    instruction: str = ""
+    prompt_template: str = ""
+
+
+@dataclass(frozen=True)
 class DocumentItem:
     doc_id: str
     title: str
